@@ -53,18 +53,27 @@ const MQTT_TOPIC_TELEMETRIA =
   process.env.NEXT_PUBLIC_MQTT_TOPIC || "scada/telemetria";
 
 const MQTT_TOPIC_RFID =
-  process.env.NEXT_PUBLIC_MQTT_RFID_TOPIC || "scada/bercario/rfid";
+  process.env.NEXT_PUBLIC_MQTT_RFID ||
+  "scada/bercario/rfid";
 
 const MQTT_TOPIC_EVENTOS =
-  process.env.NEXT_PUBLIC_MQTT_EVENTOS_TOPIC || "scada/bercario/eventos";
+  process.env.NEXT_PUBLIC_MQTT_EVENTOS ||
+  "scada/bercario/eventos";
+
+const MQTT_TOPIC_COMANDOS =
+  process.env.NEXT_PUBLIC_MQTT_COMANDOS ||
+  "scada/bercario/comandos";
 
 const MQTT_DEVICE =
-  process.env.NEXT_PUBLIC_MQTT_DEVICE || "ESP32_BERCARIO_01";
-
+  process.env.NEXT_PUBLIC_MQTT_DEVICE ||
+  "ESP32_BERCARIO_01";
+  
 const TEMPO_SEM_DADOS = 15000;
 const TEMPO_MAXIMO_VALIDACAO = 20000;
 const MAXIMO_HISTORICO = 300;
 const MAXIMO_EVENTOS_RFID_MEMORIA = 500;
+
+
 
 // ======================================================
 // TIPOS LOCAIS
@@ -380,6 +389,7 @@ export default function Dashboard() {
     useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const estadoLigacao = dados.online && !erro;
+  const clienteMqttRef = useRef<MqttClient | null>(null);
 
   // ====================================================
   // REFERÊNCIAS ACTUALIZADAS
@@ -544,8 +554,98 @@ export default function Dashboard() {
   // REGISTAR PRESENÇA DE ADULTOS
   // ====================================================
 
+
+  // ====================================================
+  // COMUNICAR RESULTADO RFID AO ESP32
+  // ====================================================
+
+  const publicarResultadoRFID = useCallback(
+    (cadastrado: boolean, uid: string): Promise<boolean> => {
+      return new Promise((resolve) => {
+        const cliente = clienteMqttRef.current;
+
+        if (!cliente?.connected) {
+          console.error("MQTT: sem ligação para comunicar o resultado RFID.");
+          resolve(false);
+          return;
+        }
+
+        const mensagem = {
+          tipo: "rfid_resultado",
+          dispositivo: MQTT_DEVICE,
+          uid,
+          cadastrado,
+        };
+
+        cliente.publish(
+          MQTT_TOPIC_COMANDOS,
+          JSON.stringify(mensagem),
+          { qos: 1, retain: false },
+          (erro) => {
+            if (erro) {
+              console.error("Erro ao publicar resultado RFID:", erro);
+              resolve(false);
+              return;
+            }
+
+            console.log("Resultado RFID enviado:", mensagem);
+            resolve(true);
+          }
+        );
+      });
+    },
+    []
+  );
+
+  // ====================================================
+  // AUTORIZAR ABERTURA DA PORTA 1
+  // ====================================================
+
+  const autorizarPorta1 = useCallback(
+    (uid: string): Promise<boolean> => {
+      return new Promise((resolve) => {
+        const cliente = clienteMqttRef.current;
+
+        if (!cliente?.connected) {
+          console.error("MQTT: não foi possível enviar autorização da Porta 1.");
+          resolve(false);
+          return;
+        }
+
+        const mensagem = {
+          tipo: "autorizar_entrada",
+          dispositivo: MQTT_DEVICE,
+          porta: 1,
+          autorizacao_id: `RFID-${Date.now()}-${uid}`,
+          validade_ms: 15000,
+        };
+
+        cliente.publish(
+          MQTT_TOPIC_COMANDOS,
+          JSON.stringify(mensagem),
+          { qos: 1, retain: false },
+          (erro) => {
+            if (erro) {
+              console.error("Erro ao enviar autorização da Porta 1:", erro);
+              resolve(false);
+              return;
+            }
+
+            console.log("Autorização da Porta 1 enviada:", mensagem);
+            resolve(true);
+          }
+        );
+      });
+    },
+    []
+  );
+
+  // ====================================================
+  // REGISTAR PRESENÇA DE ADULTOS
+  // ====================================================
+
   const registarPresencaAdulto = useCallback(
-    (pessoa: PessoaComPresenca, uid: string) => {
+    async (pessoa: PessoaComPresenca, uid: string) => {
       const novaPresenca = pessoa.presente !== true;
 
       const novosRegistos = registosRef.current.map((item) =>
@@ -565,7 +665,7 @@ export default function Dashboard() {
           "rfid"
         );
 
-        return;
+        return false;
       }
 
       adicionarEvento(
@@ -579,22 +679,42 @@ export default function Dashboard() {
         "recepcao",
         "rfid"
       );
+
+      // A autorização só é enviada depois da validação
+      // do cartão e da gravação da presença.
+      const autorizada = await autorizarPorta1(uid);
+
+      if (!autorizada) {
+        adicionarEvento(
+          "bloqueio",
+          "Autorização física não enviada",
+          `A presença de ${pessoa.nome} foi registada, mas não foi possível enviar a autorização à Porta 1. Verifique a ligação MQTT.`,
+          "critico",
+          uid,
+          "recepcao",
+          "rfid"
+        );
+
+        return false;
+      }
+
+      return true;
     },
-    [actualizarRegistos, adicionarEvento]
+    [actualizarRegistos, adicionarEvento, autorizarPorta1]
   );
+
 
   // ====================================================
   // PROCESSAMENTO INTELIGENTE RFID
   // ====================================================
 
   const processarLeituraRFID = useCallback(
-    (uidRecebido: string) => {
+    async (uidRecebido: string) => {
       const uid = normalizarUID(uidRecebido);
 
       if (!uid) return;
 
       const lista = registosRef.current;
-
       const pendente = recolhaPendenteRef.current;
 
       const pessoa = lista.find(
@@ -606,10 +726,12 @@ export default function Dashboard() {
       // ------------------------------------------------
 
       if (!pessoa) {
+        await publicarResultadoRFID(false, uid);
+
         adicionarEvento(
           "bloqueio",
           "Cartão não reconhecido",
-          "Tentativa com cartão RFID sem registo associado.",
+          "Tentativa com cartão RFID sem registo associado. Acesso recusado.",
           "critico",
           uid,
           "recepcao",
@@ -624,10 +746,12 @@ export default function Dashboard() {
       // ------------------------------------------------
 
       if (!pessoa.ativo) {
+        await publicarResultadoRFID(false, uid);
+
         adicionarEvento(
           "bloqueio",
           "Cartão desactivado",
-          `O cartão associado a ${pessoa.nome} está desactivado.`,
+          `O cartão associado a ${pessoa.nome} está desactivado. Acesso recusado.`,
           "critico",
           uid,
           "recepcao",
@@ -638,20 +762,47 @@ export default function Dashboard() {
       }
 
       // ------------------------------------------------
-      // ADULTOS: ENTRADA E SAÍDA INDEPENDENTES
+      // VERIFICAR VALIDADE DE AUTORIZADOS
       // ------------------------------------------------
-      //
-      // Um adulto não associado à criança pendente pode
-      // registar a sua própria entrada ou saída.
-      //
-      // Um adulto associado à criança pendente valida
-      // essa operação.
+
+      // Esta verificação é feita independentemente de existir
+      // ou não uma validação de criança pendente.
+
+      if (pessoa.tipo === "autorizado") {
+        const hoje = dataActualMaputo();
+
+        if (!pessoa.validade || pessoa.validade < hoje) {
+          await publicarResultadoRFID(false, uid);
+
+          adicionarEvento(
+            "bloqueio",
+            "Autorização expirada",
+            `A autorização de ${pessoa.nome} expirou ou não possui uma data de validade válida. Acesso recusado.`,
+            "critico",
+            uid,
+            "recepcao",
+            "rfid"
+          );
+
+          if (pendente) {
+            actualizarRecolha(null);
+          }
+
+          return;
+        }
+      }
+
+      // ------------------------------------------------
+      // ADULTOS: ENTRADA E SAÍDA INDEPENDENTES
       // ------------------------------------------------
 
       if (
         pessoa.tipo === "encarregado" ||
         pessoa.tipo === "autorizado"
       ) {
+        // Se existe uma criança pendente, verificar
+        // se este adulto é o responsável associado.
+
         if (pendente) {
           const crianca = lista.find(
             (item) =>
@@ -678,34 +829,11 @@ export default function Dashboard() {
             normalizarTexto(pessoa.criancaAssociada) ===
             normalizarTexto(crianca.nome);
 
+          // --------------------------------------------
+          // RESPONSÁVEL ASSOCIADO
+          // --------------------------------------------
+
           if (associacaoValida) {
-            // ------------------------------------------
-            // VALIDADE DO AUTORIZADO
-            // ------------------------------------------
-
-            if (pessoa.tipo === "autorizado") {
-              const hoje = dataActualMaputo();
-
-              if (!pessoa.validade || pessoa.validade < hoje) {
-                adicionarEvento(
-                  "bloqueio",
-                  "Autorização expirada",
-                  `A autorização de ${pessoa.nome} para ${crianca.nome} está expirada.`,
-                  "critico",
-                  uid,
-                  "recepcao",
-                  "rfid"
-                );
-
-                actualizarRecolha(null);
-                return;
-              }
-            }
-
-            // ------------------------------------------
-            // CONFIRMAR ESTADO DA CRIANÇA
-            // ------------------------------------------
-
             const estadoEsperado =
               pendente.operacao === "entrada" ? false : true;
 
@@ -724,10 +852,6 @@ export default function Dashboard() {
               return;
             }
 
-            // ------------------------------------------
-            // ACTUALIZAR PRESENÇA DA CRIANÇA
-            // ------------------------------------------
-
             const novaPresenca =
               pendente.operacao === "entrada";
 
@@ -741,8 +865,11 @@ export default function Dashboard() {
               adicionarEvento(
                 "bloqueio",
                 "Operação não concluída",
-                "A validação foi positiva, mas não foi possível guardar a alteração.",
-                "critico"
+                "A validação foi positiva, mas não foi possível guardar a alteração da criança.",
+                "critico",
+                uid,
+                "recepcao",
+                "rfid"
               );
 
               actualizarRecolha(null);
@@ -761,16 +888,33 @@ export default function Dashboard() {
               "rfid"
             );
 
+            // A criança só chega a este ponto depois de:
+            // 1. O cartão da criança ter sido apresentado.
+            // 2. O responsável associado ter sido confirmado.
+            // 3. A validade do autorizado ter sido verificada.
+            // 4. A presença da criança ter sido guardada.
+
             actualizarRecolha(null);
+
+            const autorizada = await autorizarPorta1(uid);
+
+            if (!autorizada) {
+              adicionarEvento(
+                "bloqueio",
+                "Autorização física não enviada",
+                `A validação de ${crianca.nome} foi guardada, mas não foi possível enviar a autorização à Porta 1.`,
+                "critico",
+                uid,
+                "recepcao",
+                "rfid"
+              );
+            }
+
             return;
           }
 
           // --------------------------------------------
           // ADULTO NÃO ASSOCIADO À CRIANÇA PENDENTE
-          // --------------------------------------------
-          //
-          // A presença do adulto é processada normalmente.
-          // A validação da criança continua pendente.
           // --------------------------------------------
 
           adicionarEvento(
@@ -783,12 +927,18 @@ export default function Dashboard() {
             "rfid"
           );
 
-          registarPresencaAdulto(pessoa, uid);
+          // A operação da criança continua pendente.
+          // O adulto pode registar a sua própria presença.
+          await registarPresencaAdulto(pessoa, uid);
+
           return;
         }
 
-        // Sem criança pendente: adulto entra ou sai livremente.
-        registarPresencaAdulto(pessoa, uid);
+        // ----------------------------------------------
+        // ADULTO SEM CRIANÇA PENDENTE
+        // ----------------------------------------------
+
+        await registarPresencaAdulto(pessoa, uid);
         return;
       }
 
@@ -820,19 +970,22 @@ export default function Dashboard() {
           "recepcao",
           "rfid"
         );
+
+        // IMPORTANTE:
+        // O cartão da criança, sozinho, nunca autoriza
+        // a abertura da Porta 1.
       }
     },
     [
-      adicionarEvento,
       actualizarRegistos,
       actualizarRecolha,
+      adicionarEvento,
+      publicarResultadoRFID,
+      autorizarPorta1,
       registarPresencaAdulto,
     ]
   );
 
-  // ====================================================
-  // DEDUPLICAÇÃO DE EVENTOS RFID
-  // ====================================================
 
   const processarEventoRFID = useCallback(
     (msg: MensagemMQTT) => {
@@ -1006,6 +1159,10 @@ export default function Dashboard() {
               ? "recepcao"
               : "sistema";
 
+            // --------------------------------------------------
+      // PROCESSAR EVENTOS RFID
+      // --------------------------------------------------
+
       if (
         tipoRecebido === "rfid" ||
         tipoRecebido === "leitura_rfid"
@@ -1014,63 +1171,68 @@ export default function Dashboard() {
         return;
       }
 
-      if (
+      // --------------------------------------------------
+      // EVITAR DUPLICIDADE DOS EVENTOS DAS PORTAS
+      // --------------------------------------------------
+
+      const eventoPorta =
         tipoRecebido === "abertura" ||
         tipoRecebido === "aberta" ||
-        tipoRecebido === "porta_aberta"
-      ) {
-        adicionarEvento(
-          "abertura",
-          "Porta aberta",
-          descricao,
-          "alerta",
-          identificacao,
-          local,
-          "sensor",
-          equipamento
-        );
-
-        return;
-      }
-
-      if (
+        tipoRecebido === "porta_aberta" ||
         tipoRecebido === "fechamento" ||
         tipoRecebido === "fechada" ||
-        tipoRecebido === "porta_fechada"
-      ) {
-        adicionarEvento(
-          "fechamento",
-          "Porta fechada",
-          descricao,
-          "normal",
-          identificacao,
-          local,
-          "sensor",
-          equipamento
-        );
+        tipoRecebido === "porta_fechada";
 
+      if (eventoPorta) {
         return;
       }
 
+       // Registar outros eventos que não sejam RFID nem portas
       adicionarEvento(
         "sensor",
-        typeof msg.titulo === "string"
-          ? msg.titulo
-          : "Evento do controlador",
+        tipoRecebido || "Evento do controlador",
         descricao,
-        msg.estado === "critico"
-          ? "critico"
-          : msg.estado === "alerta"
-            ? "alerta"
-            : "normal",
+        "normal",
         identificacao,
         local,
         "sensor",
         equipamento
       );
     },
-    [adicionarEvento, processarEventoRFID]
+    [processarEventoRFID, adicionarEvento]
   );
+  // ====================================================
+// ENVIAR COMANDOS PARA OS BERÇÁRIOS
+// ====================================================
+const enviarComandoBercario = useCallback(
+  (comando: string): Promise<boolean> => {
+    return new Promise((resolve) => {
+      const cliente = clienteMqttRef.current;
+
+      if (!cliente?.connected) {
+        resolve(false);
+        return;
+      }
+
+      cliente.publish(
+        MQTT_TOPIC_COMANDOS,
+        comando,
+        { qos: 1, retain: false },
+        (erro) => {
+          if (erro) {
+            console.error("Erro MQTT:", erro);
+            resolve(false);
+            return;
+          }
+
+          console.log("Comando enviado:", comando);
+          resolve(true);
+        }
+      );
+    });
+  },
+  []
+);
 
   // ====================================================
   // COMUNICAÇÃO MQTT
@@ -1132,57 +1294,53 @@ export default function Dashboard() {
     // --------------------------------------------------
     // TELEMETRIA
     // --------------------------------------------------
+function processarTelemetria(msg: MensagemMQTT) {
+  if (
+    msg.dispositivo !== undefined &&
+    msg.dispositivo !== MQTT_DEVICE
+  ) {
+    return;
+  }
 
-    function processarTelemetria(msg: MensagemMQTT) {
-      if (
-        msg.dispositivo !== undefined &&
-        msg.dispositivo !== MQTT_DEVICE
-      ) {
-        return;
-      }
+  const temperatura = numeroValido(msg.temperatura);
+  const humidade = numeroValido(msg.humidade);
+  const gas = numeroValido(msg.gas);
 
-      const temperatura = numeroValido(msg.temperatura);
-      const humidade = numeroValido(msg.humidade);
-      const gas = numeroValido(msg.gas);
+  const luminosidade = lerNumeroArray(
+    msg.luminosidade,
+    2
+  );
 
-      const luminosidade = lerNumeroArray(
-        msg.luminosidade,
-        2
-      );
+  const portas = lerBooleanArray(msg.portas, 3);
 
-      const portas = lerBooleanArray(msg.portas, 3);
+  const rfid = obterUIDMensagem(msg);
 
-      const rfid = obterUIDMensagem(msg);
+  // Compatibilidade: aceita RFID dentro da telemetria.
+  // A deduplicação é feita por processarEventoRFID.
+  if (rfid) {
+    processarEventoRFID(msg);
+  }
 
-      const agora = new Date().toISOString();
+  processarPortas(portas);
 
-      // Compatibilidade: também aceita RFID publicado
-      // dentro da mensagem de telemetria.
-      if (rfid) {
-        processarEventoRFID(msg);
-      } else {
-        ultimoRfid.current = null;
-      }
+  const agora = new Date().toISOString();
 
-      processarPortas(portas);
+  setDados({
+    temperatura,
+    humidade,
+    luminosidade,
+    gas,
+    portas,
+    rfid,
+    online: msg.online !== false,
+    atualizadoEm: agora,
+  });
 
-      setDados({
-        temperatura,
-        humidade,
-        luminosidade,
-        gas,
-        portas,
-        rfid,
-        online: msg.online !== false,
-        atualizadoEm: agora,
-      });
+  setErro(false);
+  setEstadoMqtt("online");
 
-      setErro(false);
-      setEstadoMqtt("online");
-
-      marcarInatividade();
-    }
-
+  marcarInatividade();
+}
     // --------------------------------------------------
     // RECEBER MENSAGENS
     // --------------------------------------------------
@@ -1250,6 +1408,7 @@ export default function Dashboard() {
       keepalive: 60,
       protocolVersion: 4,
     });
+    clienteMqttRef.current = cliente;
 
 cliente.on("connect", () => {
   if (!componenteAtivo) return;
@@ -1330,14 +1489,18 @@ cliente.on("connect", () => {
       setEstadoMqtt("offline");
     });
 
-    return () => {
-      componenteAtivo = false;
+  return () => {
+  componenteAtivo = false;
 
-      limparTemporizador();
+  limparTemporizador();
 
-      cliente.removeAllListeners();
-      cliente.end(true);
-    };
+  if (clienteMqttRef.current === cliente) {
+    clienteMqttRef.current = null;
+  }
+
+  cliente.removeAllListeners();
+  cliente.end(true);
+};
   }, [
     carregado,
     adicionarEvento,
@@ -2019,7 +2182,11 @@ cliente.on("connect", () => {
               </section>
 
               <section>
-                <Sensores dados={dados} />
+                <Sensores
+                dados={dados}
+                online={estadoLigacao}
+                enviarComando={enviarComandoBercario}
+              />
               </section>
 
               <section>
@@ -2037,7 +2204,11 @@ cliente.on("connect", () => {
           {/* SENSORES */}
 
           {secaoAtiva === "sensores" && (
-            <Sensores dados={dados} />
+            <Sensores
+              dados={dados}
+              online={estadoLigacao}
+              enviarComando={enviarComandoBercario}
+            />
           )}
 
           {/* RFID */}

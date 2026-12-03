@@ -2,6 +2,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import type { ReactNode } from "react";
 
 import {
   Search,
@@ -42,6 +43,8 @@ type HistoricosProps = {
   limparHistorico?: () => void;
 };
 
+const INTERVALO_DUPLICACAO = 1500;
+
 export default function Historicos({
   eventos,
   limparHistorico,
@@ -54,10 +57,64 @@ export default function Historicos({
 
   const [pesquisa, setPesquisa] = useState("");
 
+  // =====================================================
+  // REMOVER EVENTOS DUPLICADOS DE ABERTURA/FECHAMENTO
+  // =====================================================
+
+  const eventosUnicos = useMemo(() => {
+    const ordenados = [...eventos].sort(
+      (a, b) =>
+        new Date(a.dataHora).getTime() -
+        new Date(b.dataHora).getTime()
+    );
+
+    const ultimosEventos = new Map<string, number>();
+    const resultado: EventoHistorico[] = [];
+
+    for (const evento of ordenados) {
+      const timestamp = new Date(evento.dataHora).getTime();
+
+      const eEventoPorta =
+        evento.tipo === "abertura" ||
+        evento.tipo === "fechamento";
+
+      if (!eEventoPorta || !Number.isFinite(timestamp)) {
+        resultado.push(evento);
+        continue;
+      }
+
+      const identificador = [
+        evento.tipo,
+        evento.local || "",
+        evento.equipamento || "",
+        evento.identificacao || "",
+      ].join("|");
+
+      const ultimoTimestamp =
+        ultimosEventos.get(identificador);
+
+      if (
+        ultimoTimestamp !== undefined &&
+        timestamp - ultimoTimestamp < INTERVALO_DUPLICACAO
+      ) {
+        continue;
+      }
+
+      resultado.push(evento);
+      ultimosEventos.set(identificador, timestamp);
+    }
+
+    return resultado;
+  }, [eventos]);
+
+  // =====================================================
+  // FILTRAR EVENTOS
+  // =====================================================
+
   const eventosFiltrados = useMemo(() => {
     const termo = pesquisa.trim().toLowerCase();
 
-    return eventos
+    return eventosUnicos
       .filter((evento) => {
         if (filtro === "todos") return true;
 
@@ -87,7 +144,7 @@ export default function Historicos({
           evento.local,
           evento.metodoIdentificacao,
         ].some((valor) =>
-          (valor || "").toLowerCase().includes(termo)
+          String(valor || "").toLowerCase().includes(termo)
         );
       })
       .sort(
@@ -95,29 +152,37 @@ export default function Historicos({
           new Date(b.dataHora).getTime() -
           new Date(a.dataHora).getTime()
       );
-  }, [eventos, filtro, filtroLocal, pesquisa]);
+  }, [eventosUnicos, filtro, filtroLocal, pesquisa]);
 
-  const totalEntradas = eventos.filter(
+  // =====================================================
+  // INDICADORES
+  // =====================================================
+
+  const totalEntradas = eventosUnicos.filter(
     (e) => e.tipo === "entrada"
   ).length;
 
-  const totalSaidas = eventos.filter(
+  const totalSaidas = eventosUnicos.filter(
     (e) => e.tipo === "saida"
   ).length;
 
-  const totalBloqueios = eventos.filter(
+  const totalBloqueios = eventosUnicos.filter(
     (e) =>
       e.tipo === "bloqueio" ||
       e.tipo === "invasao"
   ).length;
 
-  const totalAberturas = eventos.filter(
+  const totalAberturas = eventosUnicos.filter(
     (e) => e.tipo === "abertura"
   ).length;
 
-  const totalFechamentos = eventos.filter(
+  const totalFechamentos = eventosUnicos.filter(
     (e) => e.tipo === "fechamento"
   ).length;
+
+  // =====================================================
+  // FORMATAR DATA
+  // =====================================================
 
   function formatarData(data: string) {
     const dataValida = new Date(data);
@@ -135,6 +200,10 @@ export default function Historicos({
       second: "2-digit",
     });
   }
+
+  // =====================================================
+  // NOMES DOS EVENTOS
+  // =====================================================
 
   function obterTipo(tipo: string) {
     const nomes: Record<string, string> = {
@@ -154,6 +223,10 @@ export default function Historicos({
     return nomes[tipo] || tipo;
   }
 
+  // =====================================================
+  // NOMES DOS LOCAIS
+  // =====================================================
+
   function obterLocal(local?: string) {
     const nomes: Record<string, string> = {
       recepcao: "Recepção",
@@ -164,6 +237,10 @@ export default function Historicos({
 
     return local ? nomes[local] || local : "Não indicado";
   }
+
+  // =====================================================
+  // ÍCONES
+  // =====================================================
 
   function obterIcone(tipo: string) {
     switch (tipo) {
@@ -193,6 +270,10 @@ export default function Historicos({
         return <ShieldAlert size={15} />;
     }
   }
+
+  // =====================================================
+  // CORES DOS EVENTOS
+  // =====================================================
 
   function obterCor(tipo: string) {
     const cores: Record<string, string> = {
@@ -236,6 +317,10 @@ export default function Historicos({
     );
   }
 
+  // =====================================================
+  // MÉTODO DE IDENTIFICAÇÃO
+  // =====================================================
+
   function obterMetodo(metodo?: string) {
     const metodos: Record<string, string> = {
       rfid: "RFID",
@@ -245,8 +330,14 @@ export default function Historicos({
       sistema: "Sistema",
     };
 
-    return metodo ? metodos[metodo] || metodo : "Não indicado";
+    return metodo
+      ? metodos[metodo] || metodo
+      : "Não indicado";
   }
+
+  // =====================================================
+  // IDENTIFICAÇÃO
+  // =====================================================
 
   function obterIdentificacao(evento: EventoHistorico) {
     if (evento.metodoIdentificacao === "camera") {
@@ -266,6 +357,10 @@ export default function Historicos({
 
     return evento.identificacao || "—";
   }
+
+  // =====================================================
+  // ESTADO
+  // =====================================================
 
   function obterEstado(evento: EventoHistorico) {
     if (
@@ -311,6 +406,10 @@ export default function Historicos({
     };
   }
 
+  // =====================================================
+  // FILTROS
+  // =====================================================
+
   const filtros: {
     valor: FiltroHistorico;
     nome: string;
@@ -334,10 +433,15 @@ export default function Historicos({
     { valor: "quarto_2", nome: "Quarto 2" },
   ];
 
+  // =====================================================
+  // INTERFACE
+  // =====================================================
+
   return (
     <div className="space-y-6 text-slate-100">
 
       {/* CABEÇALHO */}
+
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
         <div className="flex items-center gap-3">
           <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20">
@@ -367,8 +471,9 @@ export default function Historicos({
         )}
       </div>
 
-      {/* INDICADORES */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
+      {/* CINCO INDICADORES NA MESMA LINHA */}
+
+      <div className="grid grid-cols-5 gap-4 w-full">
 
         <Indicador
           titulo="Total de entradas"
@@ -417,6 +522,7 @@ export default function Historicos({
       </div>
 
       {/* FILTROS */}
+
       <div className="rounded-xl border border-slate-700 bg-[#142338] p-5 space-y-4">
 
         <div className="flex items-center gap-2">
@@ -427,7 +533,6 @@ export default function Historicos({
           </h3>
         </div>
 
-        {/* FILTRO POR EVENTO */}
         <div className="flex flex-wrap gap-2">
           {filtros.map(({ valor, nome }) => (
             <button
@@ -446,7 +551,6 @@ export default function Historicos({
 
         <div className="flex flex-col lg:flex-row gap-4">
 
-          {/* FILTRO POR LOCAL */}
           <select
             value={filtroLocal}
             onChange={(e) =>
@@ -461,7 +565,6 @@ export default function Historicos({
             ))}
           </select>
 
-          {/* PESQUISA */}
           <div className="relative flex-1">
             <Search
               size={18}
@@ -479,6 +582,7 @@ export default function Historicos({
       </div>
 
       {/* TABELA */}
+
       <div className="rounded-xl border border-slate-700 overflow-hidden bg-[#142338]">
 
         <div className="flex items-center justify-between p-5 border-b border-slate-700">
@@ -631,11 +735,15 @@ export default function Historicos({
   );
 }
 
+// =======================================================
+// COMPONENTE DOS INDICADORES
+// =======================================================
+
 type IndicadorProps = {
   titulo: string;
   total: number;
   descricao: string;
-  icone: React.ReactNode;
+  icone: ReactNode;
   cor: string;
   fundo: string;
 };
@@ -649,13 +757,13 @@ function Indicador({
   fundo,
 }: IndicadorProps) {
   return (
-    <div className="rounded-xl border border-slate-700 bg-[#142338] p-5">
+    <div className="rounded-xl border border-slate-700 bg-[#142338] p-4 lg:p-5 min-w-0">
       <div className="flex items-center justify-between gap-2">
         <span className="text-sm font-medium text-slate-300">
           {titulo}
         </span>
 
-        <div className={`p-2 rounded-lg ${fundo} ${cor}`}>
+        <div className={`p-2 rounded-lg shrink-0 ${fundo} ${cor}`}>
           {icone}
         </div>
       </div>

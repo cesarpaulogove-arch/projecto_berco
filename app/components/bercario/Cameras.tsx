@@ -1,4 +1,3 @@
-
 "use client";
 
 import { useState } from "react";
@@ -52,7 +51,7 @@ export default function Cameras({ cameras }: CamerasProps) {
         </span>
       </div>
 
-      <div className="grid gap-5 xl:grid-cols-2">
+     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {cameras.map((camera) => {
           const nome = camera.nome;
           const cameraUrl = camera.url?.trim() || "";

@@ -1,4 +1,3 @@
-
 "use client";
 
 import {
@@ -11,12 +10,19 @@ import {
 } from "lucide-react";
 
 import type { DadosSistema } from "./types";
+import BotoesBercarios from "./BotoesBercarios";
 
 type SensoresProps = {
   dados: DadosSistema;
+  online: boolean;
+  enviarComando: (comando: string) => Promise<boolean>;
 };
 
-export default function Sensores({ dados }: SensoresProps) {
+export default function Sensores({
+  dados,
+  online,
+  enviarComando,
+}: SensoresProps) {
   const valor = (n: number | null | undefined) =>
     n === null || n === undefined ? "--" : n;
 
@@ -56,6 +62,22 @@ export default function Sensores({ dados }: SensoresProps) {
 
       </section>
 
+      {/* CONTROLO DOS BERÇÁRIOS */}
+
+     <BotoesBercarios
+        online={online}
+        enviarComando={enviarComando}
+        porta1Fechada={
+          dados.portas[1] === null
+            ? null
+            : !dados.portas[1]
+        }
+        porta2Fechada={
+          dados.portas[2] === null
+            ? null
+            : !dados.portas[2]
+        }
+      />
       {/* SENSORES DE LUMINOSIDADE */}
 
       <section id="sensores" className="scroll-mt-24">
